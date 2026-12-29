@@ -266,7 +266,9 @@ async function run(cmd, tabId) {
   switch (cmd.type) {
     case 'status':
       return {
-        attachedTabId: lastTabId,
+        // Fallback for commands that name no tab (CLI, selftest). Not any agent's tab:
+        // each agent's own tab is in its dia_status attached_tab.
+        defaultTabId: lastTabId,
         attachedTabs: [...sessions.keys()],
         agentWindowId: await getAgentWindow(),
         agentWindowTabs: agentWindowId == null ? 0 : (await chrome.tabs.query({ windowId: agentWindowId })).length,

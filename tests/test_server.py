@@ -85,7 +85,7 @@ class Stub:
         if kind == "eval":
             return {"value": "ok"}
         if kind == "status":
-            return {"attachedTabId": None, "network": 2, "console": 2}
+            return {"defaultTabId": None, "network": 2, "console": 2}
         if kind == "cdp":
             return self.cdp(cmd.get("method"), cmd.get("params"))
         return {}

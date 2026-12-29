@@ -127,6 +127,6 @@ is on screen.
 ## Done means
 
 - `curl /health` returns ok
-- the status call returns `attachedTabId` (or `null` before first use, which is fine)
+- the status call returns `defaultTabId` (or `null` before first use, which is fine)
 - `tools/selftest.py` prints 18/18
 - the user's agent lists the correct tabs
