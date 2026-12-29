@@ -26,6 +26,11 @@ from fastmcp.utilities.types import Image
 
 BRIDGE = os.environ.get("DIA_BRIDGE_URL", "http://127.0.0.1:9777")
 CALL_TIMEOUT = float(os.environ.get("DIA_CALL_TIMEOUT", "60"))
+# Quiet mode (default on): never raise Dia's window or activate the app, so the user can
+# keep working elsewhere. A page is made the active tab inside its own window, without
+# focusing the window, for the duration of each call. new_page opens tabs in one
+# background "agent" window that every agent thread shares.
+QUIET = os.environ.get("DIA_MCP_QUIET", "1") != "0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 mcp = FastMCP(
@@ -34,15 +39,20 @@ mcp = FastMCP(
         "Controls the Dia browser the user already has open. Tool names, pageId routing "
         "and uid element references follow chrome-devtools-mcp. Start with list_pages, "
         "then take_snapshot to get uids. Page calls focus the tab, because Dia freezes "
-        "background tabs. Call dia_detach when finished."
+        "background tabs. new_page opens tabs in one shared background agent window. "
+        "Other agents may be using the same browser at the same time: work only in pages "
+        "you opened or were asked to use. Call dia_detach when finished."
     ),
 )
 
-_state: dict[str, Any] = {"attached_tab": None, "current": None}
+# Per process, which is per agent thread. Attachments live in the extension, which keeps
+# one debugger session per tab, so threads never steal each other's tab.
+_state: dict[str, Any] = {"tab": None, "current": None}
+_opened: set[int] = set()            # tabIds this thread opened with new_page
 _pages: dict[int, int] = {}          # pageId -> tabId
 _tab_to_page: dict[int, int] = {}    # tabId -> pageId
 _next_page_id = 1
-_uids: dict[str, int] = {}           # "page:uid" -> backendNodeId
+_uids: dict[str, int] = {}           # "pageId_n" uid -> backendNodeId
 _net_ids: dict[int, list[str]] = {}  # pageId -> [requestId]
 _console_ids: dict[int, list[dict]] = {}
 _bridge_spawn: dict[str, bool] = {"tried": False}
@@ -98,10 +108,17 @@ def _bridge(cmd: dict[str, Any], timeout: float | None = None) -> dict[str, Any]
 
 
 def _poller_age() -> float | None:
-    """Seconds since the extension last polled the bridge, or None if unknown."""
+    """Seconds since the extension last polled, or None if unknown.
+
+    A connected long-poll (pollers > 0) counts as fresh: its age grows while it waits,
+    which is not a parked worker and must not trigger a wake.
+    """
     try:
         with urllib.request.urlopen(BRIDGE + "/health", timeout=2) as r:
-            return json.loads(r.read() or b"{}").get("last_poll_seconds_ago")
+            h = json.loads(r.read() or b"{}")
+            if h.get("pollers"):
+                return 0.0
+            return h.get("last_poll_seconds_ago")
     except Exception:
         return None
 
@@ -117,7 +134,7 @@ def _wake_dia() -> bool:
         return False
     try:
         subprocess.run(
-            ["open", "-a", "Dia"],
+            ["open", "-g", "-a", "Dia"] if QUIET else ["open", "-a", "Dia"],
             check=False,
             timeout=10,
             stdout=subprocess.DEVNULL,
@@ -128,7 +145,17 @@ def _wake_dia() -> bool:
         return False
 
 
+# Commands that address no single tab. Everything else is routed to the selected tab.
+_TAB_FREE = {"reload_extension", "status", "list_tabs", "create_tab", "close_tab", "activate_tab", "detach", "attach"}
+# Buffer reads work on a hidden tab, so they skip the tab switch.
+_HIDDEN_OK = {"network", "body", "console", "last_dialog"}
+
+
 def _call(cmd: dict[str, Any], timeout: float | None = None) -> Any:
+    if cmd.get("type") not in _TAB_FREE and _state["tab"] is not None:
+        cmd = {"tabId": _state["tab"], **cmd}
+        if QUIET and cmd.get("type") not in _HIDDEN_OK:
+            cmd.setdefault("visible", True)
     window = timeout or CALL_TIMEOUT
     age = _poller_age()
     if age is None or age > 10:
@@ -172,10 +199,34 @@ def _ensure_dom() -> None:
 # --------------------------------------------------------------------------
 # pages and elements
 # --------------------------------------------------------------------------
+def _shared_page_ids(tab_ids: list[int]) -> dict[int, int] | None:
+    """tabId -> pageId from the bridge, the same numbers in every thread. None on an old bridge."""
+    req = urllib.request.Request(
+        BRIDGE + "/pages",
+        data=json.dumps({"tabIds": tab_ids}).encode(),
+        headers={"content-type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            res = json.loads(r.read() or b"{}")
+    except Exception:
+        return None
+    if not res.get("ok"):
+        return None
+    return {int(t): int(p) for t, p in (res.get("pages") or {}).items()}
+
+
 def _refresh_pages() -> dict[int, int]:
     global _next_page_id
     tabs = _call({"type": "list_tabs"}, timeout=20) or []
     live = {int(t["tabId"]): t for t in tabs}
+    shared = _shared_page_ids(sorted(live))
+    if shared is not None:
+        _tab_to_page.clear()
+        _tab_to_page.update(shared)
+        _pages.clear()
+        _pages.update({p: t for t, p in shared.items()})
+        return _pages
     for tab_id in list(_tab_to_page):
         if tab_id not in live:
             pid = _tab_to_page.pop(tab_id)
@@ -197,10 +248,11 @@ def _use_page(pageId: int | None) -> int:
             raise ToolError("no web tabs open in Dia")
         pid = max(pages)
     tab_id = pages[pid]
-    if _state["attached_tab"] != tab_id:
-        _call({"type": "attach", "tabId": tab_id}, timeout=30)
-        _state["attached_tab"] = tab_id
-    _call({"type": "cdp", "method": "Page.bringToFront", "params": {}}, timeout=15)
+    # Idempotent in the extension; another thread may have attached this tab already.
+    _call({"type": "attach", "tabId": tab_id}, timeout=30)
+    _state["tab"] = tab_id
+    if not QUIET:
+        _call({"type": "cdp", "method": "Page.bringToFront", "params": {}}, timeout=15)
     _state["current"] = pid
     return pid
 
@@ -300,7 +352,7 @@ def _snapshot_text(page_id: int) -> str:
     res = _call({"type": "snapshot"}) or {}
     elements = res.get("elements") or []
     lines, index = [], 0
-    for key in [k for k in _uids if k.startswith(f"{page_id}:")]:
+    for key in [k for k in _uids if k.startswith(f"{page_id}_")]:
         _uids.pop(key, None)
     lines.append(f"## Latest page snapshot")
     for el in elements:
@@ -338,9 +390,11 @@ def new_page(url: str, timeout: float = 15.0) -> str:
         url: Address to open.
         timeout: Seconds to wait for the tab to appear.
     """
-    created = _call({"type": "create_tab", "url": url, "active": True}, timeout=timeout) or {}
-    _state["attached_tab"] = None
+    created = _call({"type": "create_tab", "url": url, "active": True, "background": QUIET},
+                    timeout=timeout) or {}
     tab_id = int(created.get("tabId") or 0)
+    if tab_id:
+        _opened.add(tab_id)
     # The new tab can take a moment to show up in the tab list.
     deadline = time.time() + max(2.0, timeout)
     page_id = None
@@ -368,8 +422,9 @@ def close_page(pageId: int) -> str:
     if tab_id is None:
         raise ToolError(f"unknown pageId {pageId}")
     _call({"type": "close_tab", "tabId": tab_id}, timeout=20)
-    if _state["attached_tab"] == tab_id:
-        _state["attached_tab"] = None
+    _opened.discard(tab_id)
+    if _state["tab"] == tab_id:
+        _state["tab"] = None
         _state["current"] = None
     _tab_to_page.pop(tab_id, None)
     _pages.pop(pageId, None)
@@ -377,16 +432,17 @@ def close_page(pageId: int) -> str:
 
 
 @mcp.tool
-def select_page(pageId: int, bringToFront: bool = True) -> str:
+def select_page(pageId: int, bringToFront: bool = False) -> str:
     """Make a page the current one for later calls.
 
     Args:
         pageId: Page to select.
-        bringToFront: Show the tab in Dia.
+        bringToFront: Also raise Dia and show the tab to the user (steals focus).
     """
     _use_page(pageId)
-    if not bringToFront:
-        return f"selected page {pageId}"
+    if bringToFront:
+        _call({"type": "cdp", "method": "Page.bringToFront", "params": {}}, timeout=15)
+        _call({"type": "activate_tab", "tabId": _pages[pageId]}, timeout=15)
     return f"selected page {pageId}"
 
 
@@ -408,7 +464,7 @@ def navigate_page(
         handleBeforeUnload: How to answer an unload dialog.
     """
     pid = _use_page(pageId)
-    for key in [k for k in list(_uids) if k.startswith(f"{pid}:")]:
+    for key in [k for k in list(_uids) if k.startswith(f"{pid}_")]:
         _uids.pop(key, None)
     if type == "url":
         if not url:
@@ -1101,7 +1157,8 @@ def dia_status() -> dict[str, Any]:
     """
     res = _call({"type": "status"}, timeout=20) or {}
     return {
-        "attached_tab": _state["attached_tab"],
+        "attached_tab": _state["tab"],
+        "opened_tabs": sorted(_opened),
         "selected_page": _state["current"],
         "pages": _refresh_pages(),
         "bridge": res,
@@ -1109,17 +1166,33 @@ def dia_status() -> dict[str, Any]:
 
 
 @mcp.tool
-def dia_detach() -> str:
-    """Detach from the page and clear the debug banner.
+def dia_detach(closeOpenedPages: bool = True) -> str:
+    """Detach from this agent's pages, clear the debug banner, close pages it opened.
 
-    Not part of chrome-devtools-mcp. Call it when you are done so the user can
-    open DevTools on that tab again.
+    Not part of chrome-devtools-mcp. Call it when you are done so the user can open
+    DevTools on those tabs again. Tabs other agents are using are left alone.
+
+    Args:
+        closeOpenedPages: Also close the tabs this agent opened with new_page.
     """
-    _state["attached_tab"] = None
+    tabs = set(_opened)
+    if _state["tab"] is not None:
+        tabs.add(_state["tab"])
+    closed = 0
+    if closeOpenedPages:
+        for tab_id in sorted(_opened):
+            try:
+                _call({"type": "close_tab", "tabId": tab_id}, timeout=20)
+                closed += 1
+            except ToolError:
+                pass  # already closed by the user
+        _opened.clear()
+    if tabs:
+        _call({"type": "detach", "tabIds": sorted(tabs)}, timeout=20)
+    _state["tab"] = None
     _state["current"] = None
     _uids.clear()
-    _call({"type": "detach"}, timeout=20)
-    return "detached"
+    return f"detached from {len(tabs)} tab(s), closed {closed}"
 
 
 @mcp.tool

@@ -4,6 +4,7 @@
 One process, two roles:
   * serves the extension: GET /cmd (long-poll for work), POST /result, POST /report
   * serves callers/agents: POST /request (send a command, block for its result)
+  * POST /pages: pageIds shared by every agent process
 
 Run it in the background, then drive it:
     python bridge.py serve
@@ -37,6 +38,23 @@ results: dict[str, dict] = {}
 events: list[dict] = []
 # Liveness of the extension's long-poll, so /health can tell "asleep" from "broken".
 LAST_POLL = {"at": 0.0, "count": 0, "open": 0}
+# pageId <-> tabId, shared by every MCP server process (one per agent thread), so
+# pageId 3 means the same tab in every thread.
+PAGE_IDS: dict[int, int] = {}   # tabId -> pageId
+NEXT_PAGE = {"id": 1}
+
+
+def assign_pages(tab_ids: list[int]) -> dict[str, int]:
+    """Give every live tab a stable pageId and forget closed tabs. Returns tabId -> pageId."""
+    live = {int(t) for t in tab_ids}
+    with cond:
+        for tab in [t for t in PAGE_IDS if t not in live]:
+            PAGE_IDS.pop(tab)
+        for tab in sorted(live):
+            if tab not in PAGE_IDS:
+                PAGE_IDS[tab] = NEXT_PAGE["id"]
+                NEXT_PAGE["id"] += 1
+        return {str(t): PAGE_IDS[t] for t in live}
 
 
 def enqueue(cmd: dict) -> str:
@@ -130,6 +148,8 @@ class Handler(BaseHTTPRequestHandler):
                 results[cid] = payload
                 cond.notify_all()
             return self._json(200, {"ok": True})
+        if self.path.startswith("/pages"):
+            return self._json(200, {"ok": True, "pages": assign_pages(payload.get("tabIds") or [])})
         if self.path.startswith("/report"):
             events.append(payload)
             print(f"[event] {json.dumps(payload)[:200]}", flush=True)

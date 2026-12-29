@@ -115,8 +115,9 @@ def reset() -> None:
     server._uids.clear()
     server._net_ids.clear()
     server._console_ids.clear()
-    server._state["attached_tab"] = None
+    server._state["tab"] = None
     server._state["current"] = None
+    server._opened.clear()
     setattr(server, "_next_page_id", 1)
 
 
@@ -125,17 +126,22 @@ def install_stub() -> Stub:
     reset()
     setattr(server, "_call", stub.call)
     setattr(server, "_cdp", stub.cdp)
+    setattr(server, "_shared_page_ids", lambda tab_ids: None)  # offline: local numbering
     return stub
 
 
 ORIGINAL_CALL = server._call
 ORIGINAL_CDP = server._cdp
+ORIGINAL_SHARED = server._shared_page_ids
+ORIGINAL_POLLER_AGE = server._poller_age
+ORIGINAL_BRIDGE = server._bridge
 
 
 def uninstall_stub() -> None:
     """Restore the real bridge transport, so the live tests talk to Dia."""
     setattr(server, "_call", ORIGINAL_CALL)
     setattr(server, "_cdp", ORIGINAL_CDP)
+    setattr(server, "_shared_page_ids", ORIGINAL_SHARED)
     reset()
 
 
@@ -275,6 +281,49 @@ async def test_extras_are_the_only_ones_beyond_chrome():
     names = set(await tool_names())
     extras = names - set(CHROME_TOOLS)
     assert extras == {"dia_status", "dia_detach", "dia_cdp"}, extras
+
+
+async def test_calls_carry_the_selected_tab():
+    """Two threads share one extension, so every page command must name its tab."""
+    install_stub()
+    seen: list[dict] = []
+    setattr(server, "_call", ORIGINAL_CALL)
+    setattr(server, "_poller_age", lambda: 0.0)
+    setattr(server, "_bridge", lambda cmd, timeout=None: (seen.append(cmd), {"ok": True, "result": {}})[1])
+    try:
+        server._state["tab"] = 202
+        server._call({"type": "eval", "expression": "1"})
+        server._call({"type": "console"})
+        server._call({"type": "list_tabs"})
+        server._call({"type": "eval", "expression": "1", "tabId": 101})
+    finally:
+        setattr(server, "_poller_age", ORIGINAL_POLLER_AGE)
+        setattr(server, "_bridge", ORIGINAL_BRIDGE)
+        install_stub()
+    assert seen[0]["tabId"] == 202 and seen[0].get("visible") is server.QUIET, seen[0]
+    assert seen[1]["tabId"] == 202 and "visible" not in seen[1], seen[1]
+    assert "tabId" not in seen[2], seen[2]
+    assert seen[3]["tabId"] == 101, seen[3]
+
+
+async def test_page_ids_come_from_the_bridge():
+    install_stub()
+    setattr(server, "_shared_page_ids", lambda tab_ids: {101: 7, 202: 9})
+    text = text_of(await call("list_pages"))
+    assert "7: Example" in text and "9: Other" in text, text
+
+
+async def test_detach_closes_only_pages_this_thread_opened():
+    stub = install_stub()
+    await call("new_page", {"url": "https://new.test/"})
+    server._opened.add(303)
+    stub.calls.clear()
+    text = text_of(await call("dia_detach"))
+    closes = [c for c in stub.calls if c["type"] == "close_tab"]
+    detaches = [c for c in stub.calls if c["type"] == "detach"]
+    assert [c["tabId"] for c in closes] == [303], closes
+    assert detaches and 101 not in detaches[0]["tabIds"], detaches
+    assert "closed 1" in text, text
 
 
 # ------------------------------------------------------------------ live tests

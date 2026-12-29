@@ -203,8 +203,25 @@ written for that server work here unchanged. Pages are addressed by `pageId` and
 | Tool | What it does |
 |---|---|
 | `dia_status` | Attachment state, buffered traffic, page map |
-| `dia_detach` | Disconnect and clear the debug banner |
+| `dia_detach` | Disconnect this agent's tabs, clear the debug banner, close the pages it opened |
 | `dia_cdp` | Raw CDP command escape hatch |
+
+## Several agents at once
+
+Each agent thread (a T3 Code thread, a Claude Code session) starts its own `mcp_server.py`, and they all share the one bridge and the one Dia. They never steal tabs from each other:
+
+- `new_page` opens tabs in one shared background window, not a window per call. The window is created on first use and closed when the agents have closed every tab in it.
+- The extension keeps a debugger session per tab, with its own network, console and dialog buffers, so one agent attaching never detaches or wipes another agent's tab.
+- Commands for different tabs run in parallel; commands for the same tab run in order.
+- `pageId` numbers come from the bridge, so page 7 is the same tab in every thread.
+- Only one tab per window can be the active one. A call that needs a rendered page makes its tab active (without focusing the window) and holds that window until it finishes; network, console and dialog reads skip this.
+- `dia_detach` detaches only this agent's tabs and closes the pages it opened.
+
+After editing `extension/`, reload it without a trip to `chrome://extensions`:
+
+```bash
+python3 tools/bridge.py cmd reload_extension
+```
 
 ## dia mcp vs Chrome DevTools MCP
 

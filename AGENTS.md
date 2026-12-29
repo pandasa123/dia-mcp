@@ -109,6 +109,8 @@ is on screen.
 | One debugger per tab | If DevTools is open on the tab, attach fails. Close DevTools or use another tab. |
 | `chrome://` and extension pages cannot be attached | They are filtered out of `dia_list_tabs` by design. |
 | Attachments can drop when Dia suspends the extension worker | Re-run `dia_attach`. |
+| Several agents share one Dia | Each tab has its own debugger session and buffers. `new_page` uses one shared background window. Work only in pages you opened or were asked to use. |
+| Extension edited | `python3 tools/bridge.py cmd reload_extension` reloads it in place; a newer `tools/bridge.py` needs a bridge restart. |
 | Dia's content blocker cancels some requests | They appear as `net::ERR_BLOCKED_BY_CONTENT_BLOCKER`; not a bug. |
 
 ## Failure table
