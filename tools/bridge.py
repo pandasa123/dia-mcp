@@ -2,7 +2,7 @@
 """Dia Live Bridge — local half.
 
 One process, two roles:
-  * serves the extension: GET /cmd (long-poll for work), POST /result, POST /report
+  * serves the extension: GET /cmd (long-poll for work), POST /ack, POST /result, POST /report
   * serves callers/agents: POST /request (send a command, block for its result)
   * POST /pages: pageIds shared by every agent process
 
@@ -31,10 +31,16 @@ HOST, PORT = "127.0.0.1", 9777
 BASE = f"http://{HOST}:{PORT}"
 QUEUE_WAIT_S = 25
 CALL_WAIT_S = 90
+# A long-poll can outlive the worker that opened it (extension reload, MV3 suspension).
+# The bridge cannot see that, so a command handed to it is lost. Pollers that send
+# ?ack=1 confirm each command on receipt; one not confirmed in time goes back in line.
+ACK_WAIT_S = 3
+MAX_TRIES = 3
 
 cond = threading.Condition()
 queue: list[dict] = []
 results: dict[str, dict] = {}
+unacked: dict[str, dict] = {}   # cid -> {"cmd", "at", "tries"} handed out, not yet confirmed
 events: list[dict] = []
 # Liveness of the extension's long-poll, so /health can tell "asleep" from "broken".
 LAST_POLL = {"at": 0.0, "count": 0, "open": 0}
@@ -42,18 +48,44 @@ LAST_POLL = {"at": 0.0, "count": 0, "open": 0}
 # pageId 3 means the same tab in every thread.
 PAGE_IDS: dict[int, int] = {}   # tabId -> pageId
 NEXT_PAGE = {"id": 1}
+# Saved so a restarted bridge keeps every thread's pageIds pointing at the same tabs.
+PAGES_FILE = os.environ.get("DIA_BRIDGE_PAGES", os.path.expanduser("~/.cache/dia-mcp/pages.json"))
+
+
+def load_pages() -> None:
+    try:
+        with open(PAGES_FILE) as f:
+            saved = json.load(f)
+        PAGE_IDS.update({int(t): int(p) for t, p in saved.get("pages", {}).items()})
+        NEXT_PAGE["id"] = max([int(saved.get("next", 1)), *[p + 1 for p in PAGE_IDS.values()]])
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def save_pages() -> None:
+    try:
+        os.makedirs(os.path.dirname(PAGES_FILE), exist_ok=True)
+        tmp = PAGES_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"pages": {str(t): p for t, p in PAGE_IDS.items()}, "next": NEXT_PAGE["id"]}, f)
+        os.replace(tmp, PAGES_FILE)
+    except OSError:
+        pass
 
 
 def assign_pages(tab_ids: list[int]) -> dict[str, int]:
     """Give every live tab a stable pageId and forget closed tabs. Returns tabId -> pageId."""
     live = {int(t) for t in tab_ids}
     with cond:
+        before = dict(PAGE_IDS)
         for tab in [t for t in PAGE_IDS if t not in live]:
             PAGE_IDS.pop(tab)
         for tab in sorted(live):
             if tab not in PAGE_IDS:
                 PAGE_IDS[tab] = NEXT_PAGE["id"]
                 NEXT_PAGE["id"] += 1
+        if PAGE_IDS != before:
+            save_pages()
         return {str(t): PAGE_IDS[t] for t in live}
 
 
@@ -74,6 +106,14 @@ def wait_result(cid: str, timeout: float) -> dict:
             if left <= 0:
                 return {"ok": False, "error": "timeout waiting for extension"}
             cond.wait(min(left, 0.5))
+            sent = unacked.get(cid)
+            if sent and time.time() - sent["at"] > ACK_WAIT_S:
+                unacked.pop(cid)
+                if sent["tries"] < MAX_TRIES:
+                    sent["cmd"]["_tries"] = sent["tries"]
+                    queue.insert(0, sent["cmd"])  # its poller was dead; resend first
+                    cond.notify_all()
+        unacked.pop(cid, None)
         return results.pop(cid)
 
 
@@ -135,6 +175,8 @@ class Handler(BaseHTTPRequestHandler):
                             return
                         cond.wait(left)
                     cmd = queue.pop(0)
+                    if "ack=1" in self.path:
+                        unacked[cmd["id"]] = {"cmd": cmd, "at": time.time(), "tries": cmd.get("_tries", 0) + 1}
                 return self._json(200, cmd)
             finally:
                 LAST_POLL["open"] -= 1
@@ -142,9 +184,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         payload = self._read_json()
+        if self.path.startswith("/ack"):
+            with cond:
+                unacked.pop(payload.get("id"), None)
+            return self._json(200, {"ok": True})
         if self.path.startswith("/result"):
             cid = payload.get("id")
             with cond:
+                unacked.pop(cid, None)
                 results[cid] = payload
                 cond.notify_all()
             return self._json(200, {"ok": True})
@@ -168,6 +215,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def serve() -> None:
+    load_pages()
     print(f"bridge on {BASE}  (extension must be loaded in Dia)", flush=True)
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
 

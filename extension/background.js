@@ -564,6 +564,7 @@ async function handle(cmd) {
 // time, and two concurrent loops split commands between them: one holds a long
 // poll the other never sees, so calls look random and time out.
 let polling = false;
+const seen = new Set();  // recent command ids, so a resend never runs twice
 
 async function pollLoop() {
   if (polling) return;
@@ -572,7 +573,7 @@ async function pollLoop() {
     for (;;) {
       let cmd = null;
       try {
-        const res = await fetch(BRIDGE + '/cmd', { cache: 'no-store' });
+        const res = await fetch(BRIDGE + '/cmd?ack=1', { cache: 'no-store' });
         if (res.status === 200) cmd = await res.json();
         else await new Promise((r) => setTimeout(r, 500));
       } catch (e) {
@@ -580,6 +581,12 @@ async function pollLoop() {
         continue;
       }
       if (!cmd || !cmd.id) continue;
+      // Confirm receipt at once: the bridge resends anything unconfirmed, because a
+      // poll left open by a reloaded or suspended worker silently eats its command.
+      post('/ack', { id: cmd.id });
+      if (seen.has(cmd.id)) continue; // a resend of something already running here
+      seen.add(cmd.id);
+      if (seen.size > 500) seen.delete(seen.values().next().value);
       // Do not wait for the command: the next long-poll starts at once, so a slow
       // call from one thread never holds up another thread's calls.
       handle(cmd);
