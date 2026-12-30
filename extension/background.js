@@ -2,10 +2,11 @@
 // The extension long-polls the local bridge for commands and executes them against a
 // live Dia tab through chrome.debugger (CDP 1.3). No launch flag, no restart.
 //
-// Commands: status, list_tabs, attach, detach, create_tab, close_tab, activate_tab,
+// Commands: status, set_status, list_tabs, attach, detach, create_tab, close_tab, activate_tab,
 //           eval, cdp, navigate, snapshot, click, click_text, fill, network, body,
 //           console, shot, dialog, last_dialog, reload_extension. Tab commands take cmd.tabId and
-//           cmd.visible (make the tab active in its window while the command runs).
+//           cmd.visible (make the tab active in its window while the command runs; skipped
+//           for tabs in the shared agent tab group, which run hidden).
 
 const BRIDGE = 'http://127.0.0.1:9777';
 
@@ -64,6 +65,8 @@ async function attach(tabId) {
   await chrome.debugger.sendCommand(target, 'Page.enable');
   await chrome.debugger.sendCommand(target, 'Log.enable');
   await chrome.debugger.sendCommand(target, 'DOM.enable');
+  // Keeps a hidden tab behaving as focused, so agent-group tabs work without activating.
+  try { await chrome.debugger.sendCommand(target, 'Emulation.setFocusEmulationEnabled', { enabled: true }); } catch (e) {}
   return { tabId, url: tab.url, title: tab.title };
 }
 
@@ -121,6 +124,10 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
         defaultPrompt: params.defaultPrompt || '',
         url: params.url,
       };
+      refreshTitle();
+    } else if (method === 'Page.javascriptDialogClosed') {
+      s.dialog = null;
+      refreshTitle();
     }
   } catch (e) {}
 });
@@ -139,37 +146,68 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  if (tabState.delete(tabId)) refreshTitle();
   sessions.delete(tabId);
   if (lastTabId === tabId) lastTabId = null;
 });
 
-// ---------- shared agent window ----------
-// Every thread's new pages go into one background window instead of a window each.
-// The id lives in storage.session so a restarted worker finds the same window.
-let agentWindowId = null;
+// ---------- shared agent tab group ----------
+// Every thread's new pages go into one collapsed tab group in the user's window, the
+// way Muse does it, instead of a separate window. The tabs stay inactive: with the
+// debugger attached and focus emulation on, Dia keeps them running while hidden.
+// The group id lives in storage.session so a restarted worker finds the same group.
+const GROUP_TITLE = 'Agents';
+const GROUP_COLOR = 'purple';
+const GROUP_RE = /^(?:\S+ )?Agents(?: · \d+)?$/u; // any title this extension sets
+let agentGroupId = null;
 
-async function getAgentWindow() {
-  if (agentWindowId == null) {
-    try { agentWindowId = (await chrome.storage.session.get('agentWindowId')).agentWindowId ?? null; } catch (e) {}
+// Dia refuses tab edits while the user drags a tab; retry briefly, like Muse does.
+const BUSY = /user may be dragging a tab|tabs cannot be edited right now/i;
+async function retryBusy(fn) {
+  for (const ms of [100, 200, 400, 800, 1600]) {
+    try { return await fn(); } catch (e) {
+      if (!BUSY.test(String(e && e.message))) throw e;
+      await new Promise((r) => setTimeout(r, ms));
+    }
   }
-  if (agentWindowId == null) return null;
-  try {
-    await chrome.windows.get(agentWindowId);
-    return agentWindowId;
-  } catch (e) {
-    await setAgentWindow(null);
-    return null;
-  }
+  return fn();
 }
 
-async function setAgentWindow(id) {
-  agentWindowId = id;
-  try { await chrome.storage.session.set({ agentWindowId: id }); } catch (e) {}
+async function getAgentGroup() {
+  if (agentGroupId == null) {
+    try { agentGroupId = (await chrome.storage.session.get('agentGroupId')).agentGroupId ?? null; } catch (e) {}
+  }
+  if (agentGroupId != null) {
+    try { return await chrome.tabGroups.get(agentGroupId); } catch (e) { await setAgentGroup(null); }
+  }
+  // A reloaded extension loses storage.session; find our group again by its title.
+  const ours = (await chrome.tabGroups.query({}).catch(() => [])).filter((g) => GROUP_RE.test(g.title || ''));
+  const found = ours[0];
+  if (!found) return null;
+  await setAgentGroup(found.id);
+  // More than one (an older reload): fold the rest into this one.
+  for (const g of ours.slice(1)) {
+    const ids = (await chrome.tabs.query({ groupId: g.id })).map((t) => t.id);
+    if (ids.length) await retryBusy(() => chrome.tabs.group({ tabIds: ids, groupId: found.id })).catch(() => {});
+  }
+  if (ours.length > 1) refreshTitle();
+  return found;
 }
 
-chrome.windows.onRemoved.addListener((id) => { if (id === agentWindowId) setAgentWindow(null); });
+async function setAgentGroup(id) {
+  agentGroupId = id;
+  try { await chrome.storage.session.set({ agentGroupId: id }); } catch (e) {}
+}
 
-// Two threads opening their first page at once must not each create a window.
+chrome.tabGroups.onRemoved.addListener((g) => { if (g.id === agentGroupId) setAgentGroup(null); });
+
+async function isAgentTab(tab) {
+  if (tab.groupId == null || tab.groupId < 0) return false;
+  const g = await getAgentGroup();
+  return g != null && g.id === tab.groupId;
+}
+
+// Two threads opening their first page at once must not each create a group.
 let agentLock = Promise.resolve();
 function createAgentTab(url) {
   const next = agentLock.then(() => createAgentTabNow(url));
@@ -177,32 +215,124 @@ function createAgentTab(url) {
   return next;
 }
 
-// Close the shared window once the agents have closed every web tab in it.
-async function closeAgentWindowIfIdle() {
-  const wid = await getAgentWindow();
-  if (wid == null) return;
-  const tabs = await chrome.tabs.query({ windowId: wid });
-  if (tabs.some((t) => /^(https?|file):/i.test(t.url || t.pendingUrl || ''))) return;
-  await setAgentWindow(null);
-  try { await chrome.windows.remove(wid); } catch (e) {}
+async function createAgentTabNow(url) {
+  const group = await getAgentGroup();
+  let windowId = group?.windowId;
+  if (windowId == null) {
+    const w = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
+    windowId = w?.id;
+  }
+  let tab;
+  if (windowId == null) {
+    // No normal window open at all: make one, unfocused, and group its tab.
+    const w = await chrome.windows.create({ url, focused: false });
+    tab = w.tabs[0];
+  } else {
+    tab = await retryBusy(() => chrome.tabs.create({ windowId, url, active: false }));
+    if (tab.windowId !== windowId) {
+      // Dia can ignore windowId; move the tab next to its group.
+      const moved = await retryBusy(() => chrome.tabs.move(tab.id, { windowId, index: -1 }));
+      tab = Array.isArray(moved) ? moved[0] : moved;
+    }
+  }
+  const gid = group
+    ? await retryBusy(() => chrome.tabs.group({ tabIds: [tab.id], groupId: group.id }))
+    : await retryBusy(() => chrome.tabs.group({ tabIds: [tab.id], createProperties: { windowId: tab.windowId } }));
+  const s = stateOf(tab.id);
+  s.lastActive = s.changed = Date.now();
+  setTimeout(refreshTitle, ACTIVE_MS + 50);
+  if (!group) {
+    await setAgentGroup(gid);
+    await retryBusy(() => chrome.tabGroups.update(gid, {
+      title: `${STATUS_EMOJI.working} ${GROUP_TITLE}`, color: GROUP_COLOR, collapsed: true,
+    }));
+  } else {
+    refreshTitle(); // tab count changed
+  }
+  try { await chrome.tabs.update(tab.id, { autoDiscardable: false }); } catch (e) {}
+  return { tabId: tab.id, url: tab.url || tab.pendingUrl || url, title: tab.title || '', windowId: tab.windowId, groupId: gid };
 }
 
-async function createAgentTabNow(url) {
-  const wid = await getAgentWindow();
-  if (wid == null) {
-    const w = await chrome.windows.create({ url, focused: false });
-    await setAgentWindow(w.id);
-    const t = w.tabs && w.tabs[0];
-    return { tabId: t.id, url: t.url || url, title: t.title || '', windowId: w.id, newWindow: true };
+// ---------- group title shows status ----------
+// Like Muse: "<emoji> Agents · <tabs>". Dialogs and agent calls are seen here; finished,
+// failed and stopped only come from the agent, through set_status (dia_set_status).
+const STATUS_EMOJI = { working: '✨', waiting: '💡', completed: '✅', failed: '❕', stopped: '⏹️' };
+const REPORTED = new Set(['working', 'waiting', 'completed', 'failed', 'stopped']);
+const ACTIVE_MS = 60000;   // a tab counts as working this long after its last call
+const TITLE_MIN_MS = 1000; // at most one title change a second, so it never flickers
+const tabState = new Map(); // tabId -> { reported, busy, lastActive, changed }
+
+function stateOf(tabId) {
+  let s = tabState.get(tabId);
+  if (!s) { s = { reported: null, busy: 0, lastActive: 0, changed: 0 }; tabState.set(tabId, s); }
+  return s;
+}
+
+function tabStatus(tabId, now) {
+  if (sessions.get(tabId)?.dialog) return 'waiting';
+  const s = tabState.get(tabId);
+  if (!s) return null;
+  if (s.reported) return s.reported;
+  if (s.busy > 0 || now - s.lastActive < ACTIVE_MS) return 'working';
+  return null;
+}
+
+function beginActivity(tabId) {
+  const s = stateOf(tabId);
+  s.busy += 1;
+  s.reported = null; // a new call means the agent is at work again
+  s.lastActive = s.changed = Date.now();
+  refreshTitle();
+}
+
+function endActivity(tabId) {
+  const s = stateOf(tabId);
+  s.busy = Math.max(0, s.busy - 1);
+  s.lastActive = Date.now();
+  setTimeout(refreshTitle, ACTIVE_MS + 50); // drop the working emoji once the tab goes quiet
+}
+
+function setStatus(tabIds, state) {
+  if (state !== 'idle' && !REPORTED.has(state)) throw new Error('unknown status: ' + state);
+  for (const id of tabIds) {
+    const s = stateOf(Number(id));
+    s.reported = state === 'idle' ? null : state;
+    if (state === 'idle') s.lastActive = 0;
+    s.changed = Date.now();
   }
-  let tab = await chrome.tabs.create({ windowId: wid, url, active: true });
-  if (tab.windowId !== wid) {
-    // Dia can ignore windowId and drop the tab into the user's window; move it back.
-    const moved = await chrome.tabs.move(tab.id, { windowId: wid, index: -1 });
-    tab = Array.isArray(moved) ? moved[0] : moved;
-    await chrome.tabs.update(tab.id, { active: true });
-  }
-  return { tabId: tab.id, url: tab.url || url, title: tab.title || '', windowId: tab.windowId, newWindow: false };
+  refreshTitle();
+  return { tabIds, state };
+}
+
+let titleTimer = null;
+let lastTitleAt = 0;
+function refreshTitle() {
+  if (titleTimer) return;
+  const wait = Math.max(0, lastTitleAt + TITLE_MIN_MS - Date.now());
+  titleTimer = setTimeout(() => {
+    titleTimer = null;
+    applyTitle().catch(() => {});
+  }, wait);
+}
+
+async function groupTitle(group) {
+  const tabs = await chrome.tabs.query({ groupId: group.id });
+  const now = Date.now();
+  const st = tabs.map((t) => ({ status: tabStatus(t.id, now), changed: tabState.get(t.id)?.changed || 0 }));
+  let status = null;
+  if (st.some((x) => x.status === 'waiting')) status = 'waiting';      // needs you wins
+  else if (st.some((x) => x.status === 'working')) status = 'working';
+  else status = st.filter((x) => x.status).sort((a, b) => b.changed - a.changed)[0]?.status ?? null;
+  const count = tabs.length > 1 ? ` · ${tabs.length}` : '';
+  return `${status ? STATUS_EMOJI[status] + ' ' : ''}${GROUP_TITLE}${count}`;
+}
+
+async function applyTitle() {
+  const group = await getAgentGroup();
+  if (!group) return;
+  const title = await groupTitle(group);
+  lastTitleAt = Date.now();
+  if (title !== group.title) await retryBusy(() => chrome.tabGroups.update(group.id, { title }));
 }
 
 // ---------- serialisation ----------
@@ -224,6 +354,8 @@ function chain(map, key, fn) {
 
 async function withVisibleTab(tabId, fn) {
   const tab = await chrome.tabs.get(tabId);
+  // Agent-group tabs run hidden (focus emulation), so the user's tab never switches.
+  if (await isAgentTab(tab)) return fn();
   return chain(windowChains, tab.windowId, async () => {
     if (!tab.active) {
       await chrome.tabs.update(tabId, { active: true });
@@ -234,13 +366,19 @@ async function withVisibleTab(tabId, fn) {
   });
 }
 
-const TAB_FREE = new Set(['reload_extension', 'status', 'list_tabs', 'create_tab', 'close_tab', 'activate_tab', 'detach', 'attach']);
+const TAB_FREE = new Set(['reload_extension', 'status', 'set_status', 'list_tabs', 'create_tab', 'close_tab', 'activate_tab', 'detach', 'attach']);
 
 function dispatch(cmd) {
   if (TAB_FREE.has(cmd.type)) return run(cmd, null);
   const tabId = tabOf(cmd);
-  return chain(tabChains, tabId, () =>
-    cmd.visible ? withVisibleTab(tabId, () => run(cmd, tabId)) : run(cmd, tabId));
+  return chain(tabChains, tabId, async () => {
+    beginActivity(tabId);
+    try {
+      return await (cmd.visible ? withVisibleTab(tabId, () => run(cmd, tabId)) : run(cmd, tabId));
+    } finally {
+      endActivity(tabId);
+    }
+  });
 }
 
 // ---------- helpers ----------
@@ -270,8 +408,10 @@ async function run(cmd, tabId) {
         // each agent's own tab is in its dia_status attached_tab.
         defaultTabId: lastTabId,
         attachedTabs: [...sessions.keys()],
-        agentWindowId: await getAgentWindow(),
-        agentWindowTabs: agentWindowId == null ? 0 : (await chrome.tabs.query({ windowId: agentWindowId })).length,
+        agentGroupId: (await getAgentGroup())?.id ?? null,
+        agentGroupTitle: (await getAgentGroup())?.title ?? null,
+        agentGroupTabs: agentGroupId == null ? [] : (await chrome.tabs.query({ groupId: agentGroupId }))
+          .map((t) => ({ tabId: t.id, url: (t.url || t.pendingUrl || '').slice(0, 80), status: tabStatus(t.id, Date.now()) })),
         network: lastTabId != null && sessions.has(lastTabId) ? sessions.get(lastTabId).net.size : 0,
         console: lastTabId != null && sessions.has(lastTabId) ? sessions.get(lastTabId).console.length : 0,
       };
@@ -304,21 +444,12 @@ async function run(cmd, tabId) {
       return { tabId: tab.id, url: tab.url || cmd.url, title: tab.title || '' };
     }
 
+    case 'set_status':
+      return setStatus(cmd.tabIds || [], cmd.state);
+
     case 'close_tab': {
-      // Closing the agent window's last tab with tabs.remove leaves Dia free to pull
-      // some other tab into the emptied window; seen once with a user tab. Close the
-      // whole window instead, so no window is ever left empty.
-      const closing = await chrome.tabs.get(cmd.tabId).catch(() => null);
-      const wid = await getAgentWindow();
-      const last = closing && wid != null && closing.windowId === wid &&
-        (await chrome.tabs.query({ windowId: wid })).every((t) => t.id === cmd.tabId);
-      if (last) {
-        await setAgentWindow(null);
-        await chrome.windows.remove(wid);
-      } else {
-        await chrome.tabs.remove(cmd.tabId);
-        agentLock = agentLock.then(closeAgentWindowIfIdle).catch(() => {});
-      }
+      // Chrome removes the group by itself once its last tab closes.
+      await retryBusy(() => chrome.tabs.remove(cmd.tabId));
       sessions.delete(cmd.tabId);
       if (lastTabId === cmd.tabId) lastTabId = null;
       return { closed: cmd.tabId };
@@ -337,6 +468,7 @@ async function run(cmd, tabId) {
         ...(cmd.promptText != null ? { promptText: cmd.promptText } : {}),
       });
       sessions.get(tabId).dialog = null;
+      refreshTitle();
       return { handled: true };
     }
 
@@ -491,3 +623,4 @@ chrome.runtime.onStartup.addListener(() => wake());
 chrome.runtime.onInstalled.addListener(() => wake());
 
 wake();
+refreshTitle();

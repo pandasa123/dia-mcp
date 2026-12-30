@@ -27,9 +27,10 @@ from fastmcp.utilities.types import Image
 BRIDGE = os.environ.get("DIA_BRIDGE_URL", "http://127.0.0.1:9777")
 CALL_TIMEOUT = float(os.environ.get("DIA_CALL_TIMEOUT", "60"))
 # Quiet mode (default on): never raise Dia's window or activate the app, so the user can
-# keep working elsewhere. A page is made the active tab inside its own window, without
-# focusing the window, for the duration of each call. new_page opens tabs in one
-# background "agent" window that every agent thread shares.
+# keep working elsewhere. new_page opens tabs in one collapsed "Agents" tab group in the
+# user's window, shared by every agent thread; those tabs run hidden and are never
+# activated. Other pages are made the active tab in their window, without focusing the
+# window, for the duration of each call.
 QUIET = os.environ.get("DIA_MCP_QUIET", "1") != "0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -38,8 +39,9 @@ mcp = FastMCP(
     instructions=(
         "Controls the Dia browser the user already has open. Tool names, pageId routing "
         "and uid element references follow chrome-devtools-mcp. Start with list_pages, "
-        "then take_snapshot to get uids. Page calls focus the tab, because Dia freezes "
-        "background tabs. new_page opens tabs in one shared background agent window. "
+        "then take_snapshot to get uids. new_page opens tabs in one shared, collapsed "
+        "\"Agents\" tab group in the user's window; they run hidden. Calls on other pages "
+        "focus that tab, because Dia freezes background tabs. "
         "Other agents may be using the same browser at the same time: work only in pages "
         "you opened or were asked to use. Call dia_detach when finished."
     ),
@@ -146,7 +148,7 @@ def _wake_dia() -> bool:
 
 
 # Commands that address no single tab. Everything else is routed to the selected tab.
-_TAB_FREE = {"reload_extension", "status", "list_tabs", "create_tab", "close_tab", "activate_tab", "detach", "attach"}
+_TAB_FREE = {"reload_extension", "status", "set_status", "list_tabs", "create_tab", "close_tab", "activate_tab", "detach", "attach"}
 # Buffer reads work on a hidden tab, so they skip the tab switch.
 _HIDDEN_OK = {"network", "body", "console", "last_dialog"}
 
@@ -1193,6 +1195,27 @@ def dia_detach(closeOpenedPages: bool = True) -> str:
     _state["current"] = None
     _uids.clear()
     return f"detached from {len(tabs)} tab(s), closed {closed}"
+
+
+@mcp.tool
+def dia_set_status(status: Literal["working", "waiting", "completed", "failed", "stopped", "idle"]) -> str:
+    """Show this agent's status on the "Agents" tab group title, the way Muse does.
+
+    Not part of chrome-devtools-mcp. Applies to the pages this agent opened with
+    new_page. Calls already show ✨ and open dialogs 💡 by themselves; use this for what
+    the browser cannot see: "waiting" (💡) when the user must act, such as signing in,
+    and "completed" (✅), "failed" (❕) or "stopped" (⏹️) at the end. Pass
+    closeOpenedPages=False to dia_detach to leave the final status visible. "idle"
+    clears it. The next page call on a tab clears a reported status.
+
+    Args:
+        status: working, waiting, completed, failed, stopped or idle.
+    """
+    tabs = sorted(_opened)
+    if not tabs:
+        return "no pages opened with new_page, so there is no group status to set"
+    _call({"type": "set_status", "tabIds": tabs, "state": status}, timeout=20)
+    return f"status {status} on {len(tabs)} page(s)"
 
 
 @mcp.tool

@@ -178,7 +178,7 @@ async def test_every_chrome_devtools_tool_is_present():
     names = await tool_names()
     missing = [n for n in CHROME_TOOLS if n not in names]
     assert not missing, f"missing chrome-devtools-mcp tools: {missing}"
-    assert len(names) == 35, names
+    assert len(names) == 36, names
 
 
 async def test_tool_schemas_expose_page_id_and_uid():
@@ -280,7 +280,7 @@ async def test_unavailable_tools_explain_themselves():
 async def test_extras_are_the_only_ones_beyond_chrome():
     names = set(await tool_names())
     extras = names - set(CHROME_TOOLS)
-    assert extras == {"dia_status", "dia_detach", "dia_cdp"}, extras
+    assert extras == {"dia_status", "dia_detach", "dia_set_status", "dia_cdp"}, extras
 
 
 async def test_calls_carry_the_selected_tab():
@@ -324,6 +324,18 @@ async def test_detach_closes_only_pages_this_thread_opened():
     assert [c["tabId"] for c in closes] == [303], closes
     assert detaches and 101 not in detaches[0]["tabIds"], detaches
     assert "closed 1" in text, text
+
+
+async def test_set_status_targets_only_opened_pages():
+    stub = install_stub()
+    text = text_of(await call("dia_set_status", {"status": "completed"}))
+    assert "no pages" in text and not [c for c in stub.calls if c["type"] == "set_status"], text
+    await call("new_page", {"url": "https://new.test/"})
+    stub.calls.clear()
+    text = text_of(await call("dia_set_status", {"status": "failed"}))
+    sets = [c for c in stub.calls if c["type"] == "set_status"]
+    assert sets == [{"type": "set_status", "tabIds": [303], "state": "failed"}], sets
+    assert "tabId" not in sets[0] or sets[0]["tabId"] == 303, sets
 
 
 # ------------------------------------------------------------------ live tests

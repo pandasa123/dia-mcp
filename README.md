@@ -204,17 +204,19 @@ written for that server work here unchanged. Pages are addressed by `pageId` and
 |---|---|
 | `dia_status` | Attachment state, buffered traffic, page map |
 | `dia_detach` | Disconnect this agent's tabs, clear the debug banner, close the pages it opened |
+| `dia_set_status` | Show 💡 needs you, ✅ completed, ❕ failed or ⏹️ stopped on the "Agents" tab group |
 | `dia_cdp` | Raw CDP command escape hatch |
 
 ## Several agents at once
 
 Each agent thread (a T3 Code thread, a Claude Code session) starts its own `mcp_server.py`, and they all share the one bridge and the one Dia. They never steal tabs from each other:
 
-- `new_page` opens tabs in one shared background window, not a window per call. The window is created on first use and closed when the agents have closed every tab in it.
+- `new_page` opens tabs in one shared, collapsed "Agents" tab group in your current window, not a window per call. Its tabs stay inactive and run hidden, so your visible tab never switches. The group goes away when the agents have closed every tab in it.
+- The group title shows status, like Muse: `✨ Agents · 2` while agents are making calls (and for a minute after), `💡` when a page has an open dialog or an agent reported it needs you, and `✅`, `❕` or `⏹️` when an agent reports the end of its task with `dia_set_status`. With no status it reads `Agents`. It changes at most once a second.
 - The extension keeps a debugger session per tab, with its own network, console and dialog buffers, so one agent attaching never detaches or wipes another agent's tab.
 - Commands for different tabs run in parallel; commands for the same tab run in order.
 - `pageId` numbers come from the bridge, so page 7 is the same tab in every thread.
-- Only one tab per window can be the active one. A call that needs a rendered page makes its tab active (without focusing the window) and holds that window until it finishes; network, console and dialog reads skip this.
+- Only one tab per window can be the active one. For tabs outside the "Agents" group, a call that needs a rendered page makes its tab active (without focusing the window) and holds that window until it finishes; network, console and dialog reads skip this.
 - `dia_detach` detaches only this agent's tabs and closes the pages it opened.
 
 After editing `extension/`, reload it without a trip to `chrome://extensions`:
@@ -297,8 +299,7 @@ Yes. It is a plain stdio MCP server, so any client that speaks MCP can run it.
 No. Dia is macOS only.
 
 **Why does a call time out on a tab I am not looking at?**
-Dia freezes background tabs, so timers and requests stall there. Every page tool focuses the
-tab first. If you still see a timeout, the extension is not loaded, or the repo moved after
+Dia freezes background tabs, so timers and requests stall there. Pages an agent opens with `new_page` go into a collapsed "Agents" tab group in your current window and run hidden, with focus emulation on, so your visible tab never changes. For any other tab, every page tool focuses that tab first. If you still see a timeout, the extension is not loaded, or the repo moved after
 it was loaded.
 
 ## What is in this repo
